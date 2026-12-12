@@ -168,6 +168,7 @@ interface Reservation extends Binding {
 interface SessionDriverRetention extends TodoUnitFoldRetentionSlice {
   readonly agent: Agent
   paused: boolean
+  persistedPauseHome?: string | undefined
   goalBarPaused?: boolean
   admissionFailure?: GoalBarAdmissionFailureCategoryV1 | undefined
   reservation?: Reservation | undefined
@@ -189,8 +190,17 @@ function retainedState(
 ): SessionDriverRetention {
   let retained = sessionRetention.get(session)
   if (retained?.agent !== agent) {
-    retained = { agent, paused: sessionErrorPause(session, errorPauseHome) }
+    retained = {
+      agent,
+      paused: sessionErrorPause(session, errorPauseHome),
+      ...(errorPauseHome !== undefined ? { persistedPauseHome: errorPauseHome } : {}),
+    }
     sessionRetention.set(session, retained)
+    return retained
+  }
+  if (errorPauseHome !== undefined && retained.persistedPauseHome !== errorPauseHome) {
+    retained.paused = retained.paused || sessionErrorPause(session, errorPauseHome)
+    retained.persistedPauseHome = errorPauseHome
   }
   return retained
 }
@@ -1048,6 +1058,7 @@ export class LoopXContinuationDriver {
     state.activation = foldSessionActivation(agent.session)
     // Preserve the zero-I/O passive boundary for ordinary unactivated Sessions.
     if (state.activation.activated) {
+      retainedState(agent, agent.session, this.errorPauseHome)
       this.diagnostics.log('observe', agent.session.id, {
         status: agent.status,
         activated: true,
@@ -1145,6 +1156,9 @@ export class LoopXContinuationDriver {
     state.commands.clear()
     clearTodoUnitSessionRetention(retainedState(agent, agent.session))
     state.activation = foldSessionActivation(agent.session)
+    if (state.activation.activated) {
+      retainedState(agent, agent.session, this.errorPauseHome)
+    }
     this.requestEvaluation(state)
   }
 
@@ -1208,8 +1222,11 @@ export class LoopXContinuationDriver {
     }
 
     retainedState(capture.agent, capture.session).goalBarPaused = false
-    this.resumeAfterError(state)
     state.activation = foldSessionActivation(capture.session)
+    if (state.activation.activated) {
+      retainedState(capture.agent, capture.session, this.errorPauseHome)
+    }
+    this.resumeAfterError(state)
     if (!state.activation.activated) return { kind: 'applied' }
 
     state.retrySelection = state.activation.pendingSelection !== undefined
@@ -1277,6 +1294,9 @@ export class LoopXContinuationDriver {
     const wasActivated = state.activation.activated
     foldActivationEvent(state.activation, event)
     foldSelectionEvent(state.activation, event)
+    if (!wasActivated && state.activation.activated) {
+      retainedState(agent, state.activation.session, this.errorPauseHome)
+    }
     const nativeGoalActive = nativeGoalChange(event)
     if (nativeGoalActive !== undefined && nativeGoalActive !== state.activation.nativeGoalActive) {
       state.activation.nativeGoalActive = nativeGoalActive
@@ -1460,7 +1480,6 @@ export class LoopXContinuationDriver {
   }
 
   private stateFor(agent: Agent): DriverState {
-    retainedState(agent, agent.session, this.errorPauseHome)
     const existing = this.states.get(agent)
     if (existing !== undefined) {
       if (existing.activation.session !== agent.session) {
@@ -1476,11 +1495,22 @@ export class LoopXContinuationDriver {
         existing.commands.clear()
         existing.activation = foldSessionActivation(agent.session)
       }
+      retainedState(
+        agent,
+        agent.session,
+        existing.activation.activated ? this.errorPauseHome : undefined,
+      )
       return existing
     }
+    const activation = foldSessionActivation(agent.session)
+    retainedState(
+      agent,
+      agent.session,
+      activation.activated ? this.errorPauseHome : undefined,
+    )
     const state: DriverState = {
       agent,
-      activation: foldSessionActivation(agent.session),
+      activation,
       requested: false,
       stopping: false,
       competing: inboxHasPending(agent.inbox),
@@ -2209,6 +2239,7 @@ export class LoopXContinuationDriver {
     if (retained.paused === paused && !shouldClearPersisted) return
     retained.paused = paused
     if (!activated || this.errorPauseHome === undefined) return
+    retained.persistedPauseHome = this.errorPauseHome
     const result = writePersistedErrorPause(session, this.errorPauseHome, paused)
     if (paused && !result.ok) {
       this.diagnostics.log('resume_pause_write_failed', session.id, {

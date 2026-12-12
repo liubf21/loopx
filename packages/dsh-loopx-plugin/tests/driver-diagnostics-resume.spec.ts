@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
+import fs from 'node:fs'
 import {
   appendFile,
   chmod,
@@ -10,6 +11,7 @@ import {
   stat,
   writeFile,
 } from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -37,6 +39,7 @@ import {
   errorPauseFallbackFile,
   errorPauseFile,
   errorPauseLogDirFile,
+  writePersistedErrorPause,
 } from '../src/driver-error-pause.ts'
 
 const execFileAsync = promisify(execFile)
@@ -395,6 +398,7 @@ describe('DSH driver diagnostics and restart resume (#9299)', () => {
       isLiveAgent: () => true,
       runner: makeRunner(),
       diagnosticHome: home,
+      errorPauseHome: home,
       diagnosticsIo: slowIo,
       retryDelaysMs: [0, 0],
     })
@@ -417,6 +421,93 @@ describe('DSH driver diagnostics and restart resume (#9299)', () => {
     expect(passive.nextTurn).toHaveLength(0)
 
     await driver.dispose()
+  })
+
+  it('keeps persisted error-pause disk reads off the unactivated Session path and hydrates on activation', async () => {
+    const home = await makeTempHome('dsh-passive-no-pause-io-')
+    const logsDir = join(home, 'logs')
+    await mkdir(logsDir, { recursive: true })
+    const fillerLine = `${JSON.stringify({ time: new Date().toISOString(), sessionId: 'other-session', kind: 'observe', status: 'idle', pad: 'z'.repeat(1024) })}\n`
+    await writeFile(join(logsDir, 'dsh-loopx-driver.jsonl'), fillerLine.repeat(120), 'utf8')
+    await writeFile(join(logsDir, 'dsh-loopx-driver.jsonl.1'), fillerLine.repeat(120), 'utf8')
+
+    // Pre-persist an active error pause for a Session ID that starts unactivated before activation.
+    const prePaused = makeTestAgent('sess-delayed-activation', {
+      events: [makeSkillInvocationEvent(1), makeTurnEndEvent(2, 'error')],
+    })
+    expect(writePersistedErrorPause(prePaused.session, home, true).ok).toBe(true)
+
+    const noopIo: DriverDiagnosticsIo = {
+      async stat() { return undefined },
+      async mkdir() {},
+      async rename() {},
+      async appendFile() {},
+    }
+    const driver = new LoopXContinuationDriver({
+      isLiveAgent: () => true,
+      runner: makeRunner({ shouldRun: true }),
+      diagnosticHome: home,
+      errorPauseHome: home,
+      diagnosticsIo: noopIo,
+      makeTurnInstanceId: () => 'turn-delayed-activation',
+      retryDelaysMs: [0, 0],
+    })
+    await driver.flushDiagnostics()
+
+    const homePrefix = resolve(home)
+    const syncFsReads: string[] = []
+    const origStatSync = fs.statSync
+    const origReadFileSync = fs.readFileSync
+    const statSpy = vi.spyOn(fs, 'statSync').mockImplementation(((...args: Parameters<typeof fs.statSync>) => {
+      const target = String(args[0])
+      if (resolve(target).startsWith(homePrefix)) syncFsReads.push(`statSync:${target}`)
+      return origStatSync(...args)
+    }) as typeof fs.statSync)
+    const readSpy = vi.spyOn(fs, 'readFileSync').mockImplementation(((...args: Parameters<typeof fs.readFileSync>) => {
+      const target = String(args[0])
+      if (resolve(target).startsWith(homePrefix)) syncFsReads.push(`readFileSync:${target}`)
+      return origReadFileSync(...args)
+    }) as typeof fs.readFileSync)
+    syncBuiltinESMExports()
+
+    try {
+      // Ordinary unactivated Session performs zero synchronous pause/log reads across all hooks.
+      const passive = makeTestAgent('passive-ordinary-with-pause-home')
+      driver.observeAgent(passive.agent)
+      driver.onSessionStart(passive.agent)
+      driver.onAgentStatus(passive.agent, 'idle')
+      driver.onSessionEvent(passive.agent, makeUserEvent(1, 'hello'))
+      driver.onSessionEvent(passive.agent, makeTurnEndEvent(2, 'completed'))
+      driver.onAgentError(passive.agent)
+      driver.onInboxInserted(passive.agent, makeUserEvent(3, 'retry').data as unknown as UserMessage)
+      expect(syncFsReads).toEqual([])
+      expect(passive.nextTurn).toHaveLength(0)
+
+      // Unactivated Session whose ID even has a persisted pause file on disk still does zero disk reads
+      // until LoopX skill activation occurs.
+      const delayed = makeTestAgent('sess-delayed-activation')
+      driver.observeAgent(delayed.agent)
+      driver.onAgentStatus(delayed.agent, 'idle')
+      expect(syncFsReads).toEqual([])
+      expect(delayed.nextTurn).toHaveLength(0)
+
+      // Activating the Session lazily hydrates persisted error pause from errorPauseHome and holds continuation.
+      const skillEvent = makeSkillInvocationEvent(1)
+      delayed.appendEvent(skillEvent)
+      driver.onSessionEvent(delayed.agent, skillEvent)
+      expect(syncFsReads.length).toBeGreaterThan(0)
+      await new Promise<void>(resolvePromise => setTimeout(resolvePromise, 40))
+      expect(delayed.nextTurn).toHaveLength(0)
+
+      // Explicit GoalBar Start clears the hydrated persisted pause and queues continuation.
+      expect(await driver.evaluateActivatedSession({ agent: delayed.agent, session: delayed.session })).toEqual({ kind: 'applied' })
+      await waitFor(() => delayed.nextTurn.length === 1)
+    } finally {
+      statSpy.mockRestore()
+      readSpy.mockRestore()
+      syncBuiltinESMExports()
+      await driver.dispose()
+    }
   })
 
   it('keeps activated callbacks non-blocking under slow async disk I/O and writes ordered JSONL', async () => {
