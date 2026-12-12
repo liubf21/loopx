@@ -78,6 +78,8 @@ before(async () => {
     previewPort: 8799,
     previewAllowedOrigins: [
       'https://preview.dev.example:8443',
+      'http://[::1]:5173',
+      'https://[fe80::1]:8443',
       'https://bad.example/with-path',
       'http://user:pass@cred.example:8080',
       'https://*.wildcard.example',
@@ -212,6 +214,8 @@ test('SPA HTML static responses enforce strict CSP and security headers without 
     assert.ok(csp.includes("frame-ancestors 'none'"), csp);
     assert.ok(csp.includes("frame-src 'self' blob: http://127.0.0.1:* https://127.0.0.1:* http://localhost:* https://localhost:* http://127.0.0.1:8799 https://127.0.0.1:8799 https://preview.dev.example:8443"), csp);
     assert.ok(!csp.includes('bad.example'), csp);
+    assert.ok(!csp.includes('[::1]'), csp);
+    assert.ok(!csp.includes('[fe80::1]'), csp);
     assert.ok(!csp.includes('cred.example'), csp);
     assert.ok(!csp.includes('wildcard.example'), csp);
     assert.ok(!csp.includes('javascript:'), csp);
@@ -239,9 +243,13 @@ test('SPA HTML static responses enforce strict CSP and security headers without 
   assert.equal((await req('/api/preview-policy', undefined)).status, 401);
 
   assert.deepEqual(
-    normalizePreviewOrigins('https://a.example:3000, https://b.example https://bad.example/p http://u:p@c.example'),
+    normalizePreviewOrigins('https://a.example:3000, http://[::1]:5173 https://b.example https://bad.example/p http://u:p@c.example'),
     ['https://a.example:3000', 'https://b.example'],
   );
+
+  // IPv6 host headers cannot be represented as valid CSP3 host-source literals.
+  const ipv6HostCsp = workbenchSpaCsp('[::1]:4800', 8799, ['http://[::1]:5173']);
+  assert.ok(!ipv6HostCsp.includes('[::1]'), ipv6HostCsp);
 
   const assetRes = await fetch(base + '/bootstrap.js');
   assert.equal(assetRes.status, 200);

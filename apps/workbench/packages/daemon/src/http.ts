@@ -228,12 +228,16 @@ function writeTerminalEvent(res: ServerResponse, ev: TerminalEvent): void {
   res.write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
 }
 
+/**
+ * W3C CSP3 `host-part` grammar (`host-char = ALPHA / DIGIT / "-"`): IPv6 bracketed literals
+ * such as `[::1]` are not valid CSP `host-source` tokens and are ignored by browsers.
+ */
+const CSP_EMBEDDABLE_HOST = /^[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*$/;
+
 function parsePreviewHost(hostHeader: string | undefined): string | null {
   if (!hostHeader) return null;
   const trimmed = hostHeader.trim();
-  const ipv6 = /^(\[[0-9a-fA-F:]+\])(?::\d{1,5})?$/.exec(trimmed);
-  if (ipv6) return ipv6[1]!;
-  const host = /^([a-zA-Z0-9.-]+)(?::\d{1,5})?$/.exec(trimmed);
+  const host = /^([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*)(?::\d{1,5})?$/.exec(trimmed);
   return host ? host[1]! : null;
 }
 
@@ -256,7 +260,7 @@ export function normalizePreviewOrigin(raw: string): string | null {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
   if (parsed.username || parsed.password || parsed.search || parsed.hash) return null;
   if (parsed.pathname !== '/' && parsed.pathname !== '') return null;
-  if (!parsed.hostname || parsed.hostname.includes('*')) return null;
+  if (!parsed.hostname || !CSP_EMBEDDABLE_HOST.test(parsed.hostname)) return null;
   return parsed.origin;
 }
 

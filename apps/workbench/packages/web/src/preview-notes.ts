@@ -35,6 +35,19 @@ export function isLoopbackPreviewOrigin(rawUrl: string): boolean {
   }
 }
 
+/** Matches W3C CSP3 `host-part` syntax (excludes IPv6 bracketed literals that browsers ignore in frame-src). */
+const CSP_EMBEDDABLE_HOST = /^[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*$/;
+
+/** True when a preview URL's origin can be represented in a CSP3 `frame-src` directive. */
+export function isCspEmbeddablePreviewUrl(rawUrl: string): boolean {
+  if (!/^https?:\/\//i.test(rawUrl)) return true;
+  try {
+    return CSP_EMBEDDABLE_HOST.test(new URL(rawUrl).hostname);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Mirrors the daemon SPA CSP frame-src authorization so PreviewPanel never mounts an iframe
  * that the browser will silently block as an opaque CSP error page.
@@ -47,6 +60,7 @@ export function isApprovedExternalPreview(
   const href = externalPreview(rawUrl, appOrigin);
   if (!href) return false;
   const target = new URL(href);
+  if (!CSP_EMBEDDABLE_HOST.test(target.hostname)) return false;
   if ((policy?.loopback ?? true) && isLoopbackPreviewOrigin(href)) return true;
   if (policy?.previewPort && appOrigin) {
     try {

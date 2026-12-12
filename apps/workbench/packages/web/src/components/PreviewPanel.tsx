@@ -4,7 +4,7 @@ import type { Api, TextFile } from '../api';
 import { PREVIEWABLE_FILE } from '../paths';
 import { IconBack, IconClose, IconExternal, IconRefresh } from './icons';
 import { DockPanel } from './DockPanel';
-import { externalPreview, isApprovedExternalPreview, isLoopbackPreviewOrigin } from '../preview-notes';
+import { externalPreview, isApprovedExternalPreview, isCspEmbeddablePreviewUrl, isLoopbackPreviewOrigin } from '../preview-notes';
 import { PreviewAnnotations } from './PreviewAnnotations';
 import { t } from '../i18n';
 
@@ -70,6 +70,18 @@ export function PreviewPanel({ api, threadId, path, onClose, docked = false, onB
       }
       const signed = (await api.previewLink(threadId, path)).url;
       if (!alive.current) return;
+      if (!isCspEmbeddablePreviewUrl(signed)) {
+        let origin = signed;
+        try {
+          origin = new URL(signed).origin;
+        } catch {
+          // keep raw signed URL as fallback label
+        }
+        setUrl(null);
+        setBlockedExternalUrl(signed);
+        setError(t('preview.blockedOrigin', origin));
+        return;
+      }
       setUrl(signed);
       setRefreshedAt(Date.now());
     } catch (e) {
