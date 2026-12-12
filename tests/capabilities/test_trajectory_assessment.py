@@ -556,6 +556,105 @@ def test_windows_provider_process_paths_rejects_overlong_temp_root(
         _rmtree_extended(dir_anchor)
 
 
+def _build_supplementary_path_to_utf16_target(
+    base: Path, target_utf16_units: int
+) -> Path:
+    """Extend base with supplementary-plane segments (2 UTF-16 units / 1 code point)."""
+    from loopx.capabilities.benchmark_toolkit.trajectory_assessment import (
+        _windows_utf16_len,
+    )
+
+    path = base
+    while _windows_utf16_len(str(path)) < target_utf16_units:
+        # Each separator adds 1 UTF-16 unit; keep each component <= 36 chars so
+        # UTF-8 byte length (<= 144 bytes) stays well under POSIX NAME_MAX=255.
+        remaining = target_utf16_units - _windows_utf16_len(str(path)) - 1
+        if remaining <= 0:
+            break
+        pair_count = min(36, remaining // 2)
+        segment = ("\U00020000" * pair_count) + ("a" if remaining - pair_count * 2 == 1 else "")
+        path = path / segment
+    return path
+
+
+def test_windows_provider_process_paths_counts_utf16_code_units_for_supplementary_chars(
+    monkeypatch,
+):
+    import tempfile
+    from loopx.capabilities.benchmark_toolkit.trajectory_assessment import (
+        _provider_process_paths,
+        _windows_utf16_len,
+    )
+    from loopx.control_plane.runtime.file_paths import windows_extended_path
+
+    assert _windows_utf16_len("a") == 1
+    assert _windows_utf16_len("\u4e2d") == 1
+    assert _windows_utf16_len("\U0001f4c1") == 2
+    assert _windows_utf16_len("\U00020000") == 2
+
+    short_temp = Path(tempfile.mkdtemp(prefix="lx-"))
+    short_root = Path(tempfile.mkdtemp(prefix="lxu-"))
+    try:
+        monkeypatch.setattr(tempfile, "tempdir", str(short_temp))
+
+        # 1. CWD fits Python code-point budget (<= 240) and file paths fit <= 250
+        # code points, yet UTF-16 code units exceed MAX_PATH (> 260) -> must stage.
+        cwd_dir = _build_supplementary_path_to_utf16_target(short_root / "c", 268)
+        windows_extended_path(cwd_dir).mkdir(parents=True)
+        assert len(str(cwd_dir)) <= 240
+        assert len(str(cwd_dir / "output-schema.json")) <= 250
+        assert _windows_utf16_len(str(cwd_dir)) > 260
+        schema_bytes = b'{"type":"object"}\n'
+        windows_extended_path(cwd_dir / "output-schema.json").write_bytes(schema_bytes)
+
+        staged_cwd: Path | None = None
+        with _provider_process_paths(cwd_dir, platform_name="nt") as paths:
+            assert paths.staged is True
+            staged_cwd = paths.cwd
+            assert _windows_utf16_len(str(paths.cwd)) <= 240
+            assert paths.schema_path.read_bytes() == schema_bytes
+            paths.output_path.write_bytes(b"\xff{utf16")
+
+        assert staged_cwd is not None and not staged_cwd.exists()
+        assert (
+            windows_extended_path(cwd_dir / "model-output.json").read_bytes()
+            == b"\xff{utf16"
+        )
+
+        # 2. CWD fits UTF-16 <= 240 and schema path fits code points <= 250, yet
+        # schema path exceeds UTF-16 > 250 -> must stage.
+        file_edge_dir = _build_supplementary_path_to_utf16_target(short_root / "f", 236)
+        windows_extended_path(file_edge_dir).mkdir(parents=True)
+        assert _windows_utf16_len(str(file_edge_dir)) <= 240
+        assert len(str(file_edge_dir / "output-schema.json")) <= 250
+        assert _windows_utf16_len(str(file_edge_dir / "output-schema.json")) > 250
+        windows_extended_path(file_edge_dir / "output-schema.json").write_bytes(
+            schema_bytes
+        )
+        with _provider_process_paths(file_edge_dir, platform_name="nt") as paths:
+            assert paths.staged is True
+            assert _windows_utf16_len(str(paths.schema_path)) <= 250
+
+        # 3. TEMP root fits code points (even with lxta-00000000/output-schema.json <= 250)
+        # yet exceeds UTF-16 budget -> must fail closed before launching child.
+        overlong_utf16_temp = _build_supplementary_path_to_utf16_target(
+            short_root / "t", 252
+        )
+        windows_extended_path(overlong_utf16_temp).mkdir(parents=True)
+        assert (
+            len(str(overlong_utf16_temp / "lxta-00000000" / "output-schema.json"))
+            <= 250
+        )
+        assert _windows_utf16_len(str(overlong_utf16_temp / "lxta-00000000")) > 260
+        monkeypatch.setattr(tempfile, "tempdir", str(overlong_utf16_temp))
+        with pytest.raises(OSError, match="Windows process path limit"):
+            with _provider_process_paths(cwd_dir, platform_name="nt"):
+                pass
+    finally:
+        _rmtree_extended(short_root)
+        _rmtree_extended(short_temp)
+
+
 def test_execute_with_staged_provider_process_paths_runs_real_child_and_cleans_up(
     prepared, tmp_path, monkeypatch
 ):

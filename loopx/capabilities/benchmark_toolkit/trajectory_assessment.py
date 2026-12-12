@@ -27,9 +27,15 @@ from ..native_chat.codex_context import shared_chatgpt_transport
 
 # Windows CreateProcessW rejects \\?\ extended-length prefixes in lpCurrentDirectory
 # and fails with WinError 267 when cwd exceeds Win32 directory limits without OS
-# long-path opt-in. Keep conservative margins below 248 (dir) and 260 (file).
+# long-path opt-in. Win32 path limits are measured in UTF-16 code units (WCHAR);
+# keep conservative margins below 248 (dir) and 260 (file).
 _WINDOWS_MAX_CWD_CHARS = 240
 _WINDOWS_MAX_FILE_PATH_CHARS = 250
+
+
+def _windows_utf16_len(path_text: str) -> int:
+    """Measure Win32 UTF-16 code-unit length (surrogate pairs count as 2)."""
+    return len(path_text.encode("utf-16-le", errors="surrogatepass")) // 2
 
 
 def _windows_plain_path(path: Path) -> str:
@@ -125,8 +131,12 @@ def _provider_process_paths(
     plain_schema = _windows_plain_path(extended_dir / "output-schema.json")
     plain_output = _windows_plain_path(extended_dir / "model-output.json")
     if (
-        len(plain_dir) <= max_cwd_chars
-        and max(len(plain_schema), len(plain_output)) <= max_file_chars
+        _windows_utf16_len(plain_dir) <= max_cwd_chars
+        and max(
+            _windows_utf16_len(plain_schema),
+            _windows_utf16_len(plain_output),
+        )
+        <= max_file_chars
     ):
         yield _ProviderProcessPaths(
             cwd=Path(plain_dir),
@@ -138,16 +148,17 @@ def _provider_process_paths(
 
     temp_root_plain = _windows_plain_path(Path(tempfile.gettempdir()))
     probe_staged = Path(temp_root_plain) / "lxta-00000000"
+    probe_cwd_units = _windows_utf16_len(str(probe_staged))
     if (
-        len(str(probe_staged)) > max_cwd_chars
+        probe_cwd_units > max_cwd_chars
         or max(
-            len(str(probe_staged / "output-schema.json")),
-            len(str(probe_staged / "model-output.json")),
+            _windows_utf16_len(str(probe_staged / "output-schema.json")),
+            _windows_utf16_len(str(probe_staged / "model-output.json")),
         )
         > max_file_chars
     ):
         raise OSError(
-            f"Provider staging directory exceeds Windows process path limit ({len(str(probe_staged))} chars); "
+            f"Provider staging directory exceeds Windows process path limit ({probe_cwd_units} UTF-16 code units); "
             "configure a shorter TEMP/TMP directory."
         )
 
@@ -156,12 +167,17 @@ def _provider_process_paths(
         plain_staged = _windows_plain_path(staged_dir)
         staged_schema = Path(plain_staged) / "output-schema.json"
         staged_output = Path(plain_staged) / "model-output.json"
+        staged_cwd_units = _windows_utf16_len(plain_staged)
         if (
-            len(plain_staged) > max_cwd_chars
-            or max(len(str(staged_schema)), len(str(staged_output))) > max_file_chars
+            staged_cwd_units > max_cwd_chars
+            or max(
+                _windows_utf16_len(str(staged_schema)),
+                _windows_utf16_len(str(staged_output)),
+            )
+            > max_file_chars
         ):
             raise OSError(
-                f"Provider staging directory exceeds Windows process path limit ({len(plain_staged)} chars); "
+                f"Provider staging directory exceeds Windows process path limit ({staged_cwd_units} UTF-16 code units); "
                 "configure a shorter TEMP/TMP directory."
             )
         protect_private_path(staged_dir, directory=True)

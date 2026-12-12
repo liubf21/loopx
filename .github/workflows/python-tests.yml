@@ -1363,6 +1363,7 @@ jobs:
           tests/capabilities/test_trajectory_assessment.py::test_windows_provider_process_paths_strips_extended_prefix_when_short
           tests/capabilities/test_trajectory_assessment.py::test_windows_provider_process_paths_stages_long_directory_and_syncs_raw_bytes
           tests/capabilities/test_trajectory_assessment.py::test_windows_provider_process_paths_rejects_overlong_temp_root
+          tests/capabilities/test_trajectory_assessment.py::test_windows_provider_process_paths_counts_utf16_code_units_for_supplementary_chars
           tests/capabilities/test_trajectory_assessment.py::test_execute_with_staged_provider_process_paths_runs_real_child_and_cleans_up
           tests/capabilities/test_trajectory_assessment_store.py::test_source_scoped_deep_namespace_uses_windows_extended_path_without_shortening_hashes
           tests/capabilities/test_trajectory_assessment_store.py::test_source_scoped_deep_namespace_register_execute_and_readback_end_to_end
